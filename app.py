@@ -1841,8 +1841,7 @@ def render_map_section(day_offset: int, all_spot_data: list, is_mobile: bool = F
     with col_map:
         m = folium.Map(
             location=[-33.86, 151.22], zoom_start=11,
-            tiles="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
-            attr="© OpenStreetMap · CARTO",
+            tiles="OpenStreetMap",
         )
 
         # Render regular spots first so top-pick markers sit on top
