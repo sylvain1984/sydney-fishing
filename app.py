@@ -18,7 +18,7 @@ import folium
 from streamlit_folium import st_folium
 
 import config as cfg
-from services.weather import get_marine_forecast
+from services.weather import FORECAST_RETRY_SECONDS, get_marine_forecast
 from services.tides import get_tides_for_date, get_tide_source_label, is_estimated_tide
 from services.fuel import get_nearby_fuel
 from services.stats import (
@@ -208,6 +208,8 @@ def _pill(text: str, tone: str = "blue", sm: bool = True) -> str:
 
 
 def _status_text(safety: dict) -> str:
+    if safety.get("unavailable"):
+        return "数据不足"
     return {"sage": "推荐", "amber": "谨慎", "coral": "危险"}.get(safety.get("color"), "参考")
 
 
@@ -546,7 +548,7 @@ def spot_matches(spot: dict) -> bool:
     )
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=FORECAST_RETRY_SECONDS, show_spinner=False)
 def _build_day_payload(
     day_offset: int,
     sydney_date_key: str,
@@ -609,17 +611,31 @@ def _build_day_payload(
     }
 
 
-def _val_color(value: float, warn: float, danger: float) -> str:
+def _val_color(value: float | None, warn: float, danger: float) -> str:
+    if value is None: return "#8a9cb2"
     if value >= danger: return "#cc5e54"
     if value >= warn:   return "#d99540"
     return "#4f9b76"
+
+
+def _forecast_value(value, unit: str) -> str:
+    return "—" if value is None else f"{value}{unit}"
 
 
 # ── 天气面板 ──────────────────────────────────────────────────────────────
 
 def render_weather_panel(day_weather: dict, data_ok: bool, next_day: dict = None) -> None:
     if not data_ok:
-        st.warning("⚠️ 天气数据加载失败，以下为估算值。")
+        st.warning("部分天气或海况预报暂不可用。以下显示已取得的预报，缺项以 — 标示。")
+        temp, rain = st.columns(2)
+        wind, swell = st.columns(2)
+        high = _forecast_value(day_weather.get("temp"), "°")
+        low = _forecast_value(day_weather.get("temp_min"), "°")
+        temp.metric("最高 / 最低气温", f"{high} / {low}")
+        rain.metric("预计降水", _forecast_value(day_weather.get("precipitation"), " mm"))
+        wind.metric("风速", _forecast_value(day_weather.get("wind"), " km/h"))
+        swell.metric("涌浪", _forecast_value(day_weather.get("swell_height"), " m"))
+        return
 
     temp         = day_weather.get("temp") or 0
     temp_min     = day_weather.get("temp_min") or 0
@@ -1001,11 +1017,11 @@ def render_hero_card(
     bar_grad = bar_map.get(safety["color"], bar_map["sage"])
 
     is_fw    = spot.get("water_type") == "freshwater"
-    swell    = day_weather.get("swell_height") or 0
-    wind     = day_weather.get("wind") or 0
+    swell    = day_weather.get("swell_height")
+    wind     = day_weather.get("wind")
     sw_color = "#8a9cb2" if is_fw else _val_color(swell, SHELTERED_SWELL_WARN, OCEAN_SWELL_DANGER)
     wi_color = _val_color(wind, SHELTERED_WIND_WARN, OCEAN_WIND_DANGER)
-    swell_val_html = "淡水" if is_fw else f"{swell}m"
+    swell_val_html = "淡水" if is_fw else _forecast_value(swell, "m")
     swell_label    = "水域" if is_fw else "涌浪"
     time_window = _best_window_times(spot["best_window"], tides) if tides else "—"
 
@@ -1057,7 +1073,7 @@ def render_hero_card(
         </div>
         <div class="hero-stats-grid" style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:12px">
             {_mini_stat(swell_label, swell_val_html, "text" if is_fw else safety["color"])}
-            {_mini_stat("风速", f"{wind}km/h", safety["color"] if wi_color != "#4f9b76" else "text")}
+            {_mini_stat("风速", _forecast_value(wind, "km/h"), safety["color"] if wi_color != "#4f9b76" else "text")}
             {_mini_stat("最佳时段", time_window, "blue")}
         </div>
         <div style="margin-bottom:5px">{fish_html}</div>
@@ -1137,11 +1153,11 @@ def render_spot_card(
     badge_txt = text_map.get(safety["color"], "#3a7f5d")
 
     is_fw = spot.get("water_type") == "freshwater"
-    swell = spot_weather.get("swell_height") or 0
-    wind  = spot_weather.get("wind") or 0
+    swell = spot_weather.get("swell_height")
+    wind  = spot_weather.get("wind")
     sw_color    = "#8a9cb2" if is_fw else _val_color(swell, SHELTERED_SWELL_WARN, OCEAN_SWELL_DANGER)
     wi_color    = _val_color(wind,  SHELTERED_WIND_WARN,  OCEAN_WIND_DANGER)
-    swell_val_html  = "淡水" if is_fw else f"{swell}m"
+    swell_val_html  = "淡水" if is_fw else _forecast_value(swell, "m")
     swell_label_str = "🏞️ 水域" if is_fw else "🌊 浪涌"
     time_window = _best_window_times(spot["best_window"], spot_tides)
 
@@ -1225,7 +1241,7 @@ def render_spot_card(
 
         f'<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'
         f'{_mini_stat("浪涌" if not is_fw else "水域", swell_val_html, stat_tone if not is_fw else "text")}'
-        f'{_mini_stat("风速", f"{wind}km/h", stat_tone if wi_color != "#4f9b76" else "text")}'
+        f'{_mini_stat("风速", _forecast_value(wind, "km/h"), stat_tone if wi_color != "#4f9b76" else "text")}'
         f'{_mini_stat("黄金时段", time_window, "blue")}'
         f'{_mini_stat("家庭", family_display, "text")}'
         f'</div>'
@@ -1463,6 +1479,9 @@ def render_decision_panel(all_spot_data: list, day_w: dict, base_tides: list, la
     elif green_n > 0:
         v1_band, v1_kicker = "var(--amber)", "△ CAUTION · OVERALL"
         v1_title, v1_body  = "优先内湾钓点", f"{green_n} 个内湾钓点可安全前往"
+    elif any(sa.get("unavailable") for _, sa, _, _ in all_spot_data):
+        v1_band, v1_kicker = "var(--amber)", "△ 预报不完整"
+        v1_title, v1_body = "暂无推荐钓点", "部分钓点缺少风浪预报，请核对 BOM 官方预报"
     else:
         v1_band, v1_kicker = "var(--coral)", "⊘ NO-GO · OVERALL"
         v1_title, v1_body  = "暂不建议出行", "浪涌与风速均超安全阈值，建议改期"
@@ -1473,7 +1492,7 @@ def render_decision_panel(all_spot_data: list, day_w: dict, base_tides: list, la
     )
     exposed_danger = sum(
         1 for s, sa, _, _ in all_spot_data
-        if s.get("water_type") in {"ocean", "boat"} and sa["color"] == "coral"
+        if s.get("water_type") in {"ocean", "boat"} and sa["color"] == "coral" and not sa.get("unavailable")
     )
     go_now = green_n
     caution_now = orange_n
@@ -1482,7 +1501,9 @@ def render_decision_panel(all_spot_data: list, day_w: dict, base_tides: list, la
     swell_val = day_w.get("swell_height") or 0
     wind_val  = day_w.get("wind") or 0
     ocean_danger = swell_val > OCEAN_SWELL_DANGER or wind_val > OCEAN_WIND_DANGER
-    if ocean_danger and protected_ok > 0:
+    if day_w.get("wind") is None or day_w.get("swell_height") is None:
+        action_text = "悉尼整体风浪预报不完整，出发前请核对 BOM 官方预报。"
+    elif ocean_danger and protected_ok > 0:
         action_text = "优先走内湾/咸淡水，尽量避开高暴露海域。"
     elif ocean_danger:
         action_text = "今日整体风险高，建议改期或仅短时试钓。"
@@ -1641,8 +1662,8 @@ def _render_map_spot_detail(spot: dict, safety: dict, tides: list, weather: dict
     border, badge_bg, badge_txt = c_map.get(safety["color"], c_map["sage"])
     wt    = spot.get("water_type", "harbour")
     is_fw = wt == "freshwater"
-    swell = weather.get("swell_height") or 0
-    wind  = weather.get("wind") or 0
+    swell = weather.get("swell_height")
+    wind  = weather.get("wind")
     sw_color = "#8a9cb2" if is_fw else _val_color(swell, SHELTERED_SWELL_WARN, OCEAN_SWELL_DANGER)
     wi_color = _val_color(wind, SHELTERED_WIND_WARN, OCEAN_WIND_DANGER)
     time_win = _best_window_times(spot["best_window"], tides)
@@ -1679,7 +1700,7 @@ def _render_map_spot_detail(spot: dict, safety: dict, tides: list, weather: dict
     _TAB_H = 'height:300px;overflow-y:auto;padding-right:2px'
 
     with t1:
-        swell_val = "淡水" if is_fw else f"{swell}m"
+        swell_val = "淡水" if is_fw else _forecast_value(swell, "m")
         swell_tone = "text" if is_fw else ("coral" if sw_color == "#cc5e54" else "amber" if sw_color == "#d99540" else "text")
         wind_tone  = "coral" if wi_color == "#cc5e54" else "amber" if wi_color == "#d99540" else "text"
         if is_fw:
@@ -1702,7 +1723,7 @@ def _render_map_spot_detail(spot: dict, safety: dict, tides: list, weather: dict
             f'<div style="{_TAB_H}">'
             f'<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:12px">'
             f'{_mini_stat("浪涌" if not is_fw else "水域", swell_val, swell_tone)}'
-            f'{_mini_stat("风速", f"{wind}km/h", wind_tone)}'
+            f'{_mini_stat("风速", _forecast_value(wind, "km/h"), wind_tone)}'
             f'{_mini_stat("黄金时段", time_win, "blue")}'
             f'{_mini_stat("家庭", "⭐"*family_stars if family_stars else "—", "text")}'
             f'</div>'
@@ -1795,8 +1816,8 @@ def render_spot_card_mobile(
     border_map = {"sage": "#4f9b76", "amber": "#d99540", "coral": "#cc5e54"}
     border = border_map.get(safety["color"], "#4f9b76")
     is_fw = spot.get("water_type") == "freshwater"
-    swell = spot_weather.get("swell_height") or 0
-    wind = spot_weather.get("wind") or 0
+    swell = spot_weather.get("swell_height")
+    wind = spot_weather.get("wind")
     time_window = _best_window_times(spot["best_window"], spot_tides)
     wt_badge = _wt_pill(spot)
     fish_chips = _limited_pills(spot["fish_tags"], "blue", limit=4)
@@ -1810,8 +1831,8 @@ def render_spot_card_mobile(
         f'<div style="margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">{_reputation_badge(safety)}{wt_badge}</div>'
         f'<div style="margin-top:6px;overflow-x:auto;white-space:nowrap;padding-bottom:2px;-webkit-overflow-scrolling:touch">{fish_chips}</div>'
         f'<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px">'
-        f'{_mini_stat("浪涌" if not is_fw else "水域", ("淡水" if is_fw else f"{swell}m"), "text")}'
-        f'{_mini_stat("风速", f"{wind}km/h", "text")}'
+        f'{_mini_stat("浪涌" if not is_fw else "水域", ("淡水" if is_fw else _forecast_value(swell, "m")), "text")}'
+        f'{_mini_stat("风速", _forecast_value(wind, "km/h"), "text")}'
         f'{_mini_stat("时段", time_window, "blue")}'
         f'</div>'
         f'</div>',
@@ -1973,7 +1994,7 @@ def render_map_section(day_offset: int, all_spot_data: list, is_mobile: bool = F
           <div style="display:flex;gap:10px;align-items:center">
             <span><span style="background:#4f9b76;width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px"></span>推荐 {status_counts["sage"]}</span>
             <span><span style="background:#d99540;width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px"></span>谨慎 {status_counts["amber"]}</span>
-            <span><span style="background:#cc5e54;width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px"></span>危险 {status_counts["coral"]}</span>
+            <span><span style="background:#cc5e54;width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px"></span>暂缓 {status_counts["coral"]}</span>
           </div>
           {pick_legend_row}
           <div style="color:#5b6e87;font-size:10.5px;border-top:1px solid rgba(15,30,50,0.08);
@@ -2070,7 +2091,10 @@ def render_day_tab(day_offset: int, overview_weather: dict) -> None:
     _w, _s, _r = (day_w.get("wind") or 0), (day_w.get("swell_height") or 0), (day_w.get("rain_prob") or 0)
     _ocean_bad    = _s > OCEAN_SWELL_DANGER or _w > OCEAN_WIND_DANGER
     _shelter_bad  = _s > SHELTERED_SWELL_WARN or _w > SHELTERED_WIND_WARN
-    if _ocean_bad and _shelter_bad:
+    if day_w.get("wind") is None or day_w.get("swell_height") is None:
+        _s_emoji, _s_col, _s_bg, _s_bd = "⚠️", "#a06c20", "#fcf2e0", "#d99540"
+        _s_msg = f"{label}缺少风速或涌浪预报，出发前请核对 BOM 官方预报"
+    elif _ocean_bad and _shelter_bad:
         _s_emoji, _s_col, _s_bg, _s_bd = "⛔", "#b1453b", "#fbeae8", "#cc5e54"
         _s_msg = f"{label}整体风浪偏大，建议推迟出钓或仅选淡水钓点"
     elif _ocean_bad:
@@ -2195,7 +2219,9 @@ def render_day_tab(day_offset: int, overview_weather: dict) -> None:
     top_amber = [(s, sa, ti, sw) for s, sa, ti, sw in all_spot_data if sa["color"] == "amber" and s.get("water_type") not in _exclude_wt]
     top_safe  = top_sage or top_amber
     is_amber_fallback = not top_sage and bool(top_amber)
-    pick_accent = "海况温和，综合评分最优" if not is_amber_fallback else "无满分点，以下为谨慎可前往钓点"
+    pick_accent = "暂无推荐钓点"
+    if top_safe:
+        pick_accent = "无满分点，以下为谨慎可前往钓点" if is_amber_fallback else "海况温和，综合评分最优"
     section_head(f"TOP PICK · {label.upper()}", f"{label}精选推荐", pick_accent)
     if top_safe:
         top3 = top_safe[:3]
@@ -2222,9 +2248,9 @@ def render_day_tab(day_offset: int, overview_weather: dict) -> None:
             'border-radius:14px;padding:20px 24px;border:1px solid #f0e3c0;'
             'border-left:4px solid var(--gold)">'
             '<div style="font-family:var(--serif-zh);font-size:17px;font-weight:600;margin-bottom:6px">'
-            f'当日海况不佳，暂无推荐钓点</div>'
+            '当日暂无推荐钓点</div>'
             '<div style="font-size:13px;color:var(--muted);line-height:1.55">'
-            '涌浪或风速超出安全阈值。调整侧边栏筛选条件、改去内湾试试手气。</div>'
+            '部分钓点的风浪可能超标或缺少预报。出发前请核对 BOM 官方预报。</div>'
             '</div>',
             unsafe_allow_html=True,
         )
@@ -2479,7 +2505,7 @@ if selected_page == "🎣 钓点推荐":
         _safety = assess_safety(_spot, _overview_today_weather)
         if _safety["color"] == "sage":
             hero_safe += 1
-        if _spot.get("water_type") in {"ocean", "boat"} and _safety["color"] == "coral":
+        if _spot.get("water_type") in {"ocean", "boat"} and _safety["color"] == "coral" and not _safety.get("unavailable"):
             hero_ocean_danger += 1
 
     st.markdown(
@@ -2517,6 +2543,7 @@ if selected_page == "🎣 钓点推荐":
 
     def _day_weather_icon(i: int) -> str:
         w = _day_overview["days"][i]
+        if w.get("wind") is None or w.get("swell_height") is None: return "⚠️"
         if (w.get("rain_prob") or 0) >= 60: return "🌧"
         if (w.get("wind") or 0) > OCEAN_WIND_DANGER or (w.get("swell_height") or 0) > OCEAN_SWELL_DANGER: return "⚠️"
         return "☀️"

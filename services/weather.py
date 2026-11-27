@@ -1,119 +1,116 @@
-# ============================================================
-# services/weather.py — 天气与海况数据服务
-# ============================================================
+"""Fetch daily weather and marine forecasts independently from Open-Meteo."""
 
-import streamlit as st
+from datetime import date, datetime, timedelta
+from time import monotonic
+from zoneinfo import ZoneInfo
+
 import requests
-from datetime import datetime, timedelta
+import streamlit as st
+
 from config import WEATHER_CACHE_TTL
+
+FORECAST_RETRY_SECONDS = 30
+SYDNEY_TZ = ZoneInfo("Australia/Sydney")
+WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
+MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
+WEATHER_FIELDS = {
+    "temp": "temperature_2m_max",
+    "temp_min": "temperature_2m_min",
+    "wind": "wind_speed_10m_max",
+    "wind_direction": "wind_direction_10m_dominant",
+    "rain_prob": "precipitation_probability_max",
+    "precipitation": "precipitation_sum",
+    "uv": "uv_index_max",
+}
+MARINE_FIELDS = {
+    "wave": "wave_height_max",
+    "swell_height": "swell_wave_height_max",
+    "swell_direction": "swell_wave_direction_dominant",
+    "swell_period": "swell_wave_period_max",
+}
+# A brief cooldown prevents a network outage from blocking on every spot.
+_retry_after = {}
 
 
 def _round_coord(val: float, precision: float = 0.05) -> float:
     return round(val / precision) * precision
 
 
-def _get_json(url: str) -> dict:
-    response = requests.get(url, timeout=10)
+@st.cache_data(ttl=WEATHER_CACHE_TTL, show_spinner=False)
+def _fetch_daily(url: str, lat: float, lon: float, first_day: date) -> dict:
+    if monotonic() < _retry_after.get(url, 0):
+        raise RuntimeError("Open-Meteo connection is temporarily unavailable")
+
+    fields = WEATHER_FIELDS if url == WEATHER_URL else MARINE_FIELDS
+    try:
+        response = requests.get(
+            url,
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "daily": ",".join(fields.values()),
+                "timezone": "Australia/Sydney",
+                "forecast_days": 3,
+            },
+            timeout=(10, 12),
+        )
+    except (requests.ConnectionError, requests.Timeout):
+        _retry_after[url] = monotonic() + FORECAST_RETRY_SECONDS
+        raise
+
+    if response.status_code == 429 or response.status_code >= 500:
+        _retry_after[url] = monotonic() + FORECAST_RETRY_SECONDS
     response.raise_for_status()
+
     data = response.json()
     if data.get("error"):
         raise RuntimeError(data.get("reason") or "Open-Meteo returned an error")
-    return data
+    daily = data.get("daily") or {}
+    dates = [(first_day + timedelta(days=i)).isoformat() for i in range(3)]
+    if daily.get("time") != dates:
+        raise RuntimeError("Open-Meteo returned unexpected forecast dates")
+
+    values = {}
+    for key, field in fields.items():
+        rows = daily.get(field)
+        if not isinstance(rows, list) or len(rows) != len(dates):
+            raise RuntimeError(f"Open-Meteo omitted {field}")
+        values[key] = rows
+    if url == WEATHER_URL and any(
+        value is None for key in ("temp", "temp_min", "wind") for value in values[key]
+    ):
+        raise RuntimeError("Open-Meteo omitted temperature or wind")
+    return values
 
 
-def _series(values, default=None, length: int = 3) -> list:
-    values = values or []
-    return [
-        values[i] if i < len(values) and values[i] is not None else default
-        for i in range(length)
-    ]
-
-
-@st.cache_data(ttl=WEATHER_CACHE_TTL, show_spinner=False)
-def _fetch_forecast(lat: float, lon: float) -> dict:
+@st.cache_data(ttl=FORECAST_RETRY_SECONDS, show_spinner=False)
+def _fetch_forecast(lat: float, lon: float, first_day: date) -> dict:
+    weather, marine, errors = {}, {}, {}
     try:
-        weather_url = (
-            f"https://api.open-meteo.com/v1/forecast"
-            f"?latitude={lat}&longitude={lon}"
-            f"&daily=temperature_2m_max,temperature_2m_min,"
-            f"wind_speed_10m_max,wind_direction_10m_dominant,"
-            f"precipitation_sum,precipitation_probability_max,"
-            f"uv_index_max"
-            f"&timezone=Australia%2FSydney"
-        )
-        marine_url = (
-            f"https://marine-api.open-meteo.com/v1/marine"
-            f"?latitude={lat}&longitude={lon}"
-            f"&daily=wave_height_max,swell_wave_height_max,"
-            f"swell_wave_direction_dominant,swell_wave_period_max"
-            f"&timezone=Australia%2FSydney"
-        )
-        w = _get_json(weather_url)
-        m = _get_json(marine_url)
+        weather = _fetch_daily(WEATHER_URL, lat, lon, first_day)
+    except (requests.RequestException, ValueError, RuntimeError) as exc:
+        errors["weather"] = str(exc)
 
-        marine_daily = m.get("daily", {})
-        if not any(v for v in (marine_daily.get("swell_wave_height_max") or [])):
-            fallback_url = (
-                "https://marine-api.open-meteo.com/v1/marine"
-                "?latitude=-33.9&longitude=151.3"
-                "&daily=wave_height_max,swell_wave_height_max,"
-                "swell_wave_direction_dominant,swell_wave_period_max"
-                "&timezone=Australia%2FSydney"
-            )
-            m = _get_json(fallback_url)
-            marine_daily = m.get("daily", {})
+    try:
+        marine = _fetch_daily(MARINE_URL, lat, lon, first_day)
+        if all(v is None for v in marine["swell_height"]):
+            marine = _fetch_daily(MARINE_URL, -33.9, 151.3, first_day)
+        if any(v is None for v in marine["swell_height"]):
+            errors["marine"] = "Open-Meteo omitted swell height"
+    except (requests.RequestException, ValueError, RuntimeError) as exc:
+        errors["marine"] = str(exc)
 
-        wd = w["daily"]
-        if len(wd.get("time", [])) < 3:
-            raise RuntimeError("Open-Meteo returned fewer than 3 forecast days")
-
-        wind_dir = _series(wd.get("wind_direction_10m_dominant"))
-        rain_prob = _series(wd.get("precipitation_probability_max"), 0)
-        precipitation = _series(wd.get("precipitation_sum"), 0.0)
-        uv_index = _series(wd.get("uv_index_max"), 0.0)
-        wave = _series(marine_daily.get("wave_height_max"))
-        swell_height = _series(marine_daily.get("swell_wave_height_max"))
-        swell_direction = _series(marine_daily.get("swell_wave_direction_dominant"))
-        swell_period = _series(marine_daily.get("swell_wave_period_max"))
-
-        days = []
-        for i in range(3):
-            days.append({
-                "date":           wd["time"][i],
-                "temp":           wd["temperature_2m_max"][i],
-                "temp_min":       wd["temperature_2m_min"][i],
-                "wind":           wd["wind_speed_10m_max"][i],
-                "wind_direction": wind_dir[i],
-                "rain_prob":      rain_prob[i] or 0,
-                "precipitation":  precipitation[i] or 0,
-                "wave":           wave[i],
-                "swell_height":   swell_height[i],
-                "swell_direction":swell_direction[i],
-                "swell_period":   swell_period[i],
-                "uv":             round(uv_index[i] or 0, 1),
-            })
-        return {"success": True, "days": days}
-
-    except Exception as exc:
-        today = datetime.now()
-        fallback = [
-            {
-                "date":           (today + timedelta(days=i)).strftime("%Y-%m-%d"),
-                "temp":           21.0,
-                "temp_min":       15.0,
-                "wind":           12.0,
-                "wind_direction":  180,
-                "rain_prob":       10,
-                "precipitation":    0.0,
-                "wave":            1.1,
-                "swell_height":    0.9,
-                "swell_direction": 140,
-                "swell_period":    8.5,
-            }
-            for i in range(3)
-        ]
-        return {"success": False, "days": fallback, "error": str(exc)}
+    days = [
+        {
+            "date": (first_day + timedelta(days=i)).isoformat(),
+            **{key: weather[key][i] if key in weather else None for key in WEATHER_FIELDS},
+            **{key: marine[key][i] if key in marine else None for key in MARINE_FIELDS},
+        }
+        for i in range(3)
+    ]
+    return {"success": not errors, "days": days, "errors": errors}
 
 
 def get_marine_forecast(lat: float, lon: float) -> dict:
-    return _fetch_forecast(_round_coord(lat), _round_coord(lon))
+    today = datetime.now(SYDNEY_TZ).date()
+    return _fetch_forecast(_round_coord(lat), _round_coord(lon), today)

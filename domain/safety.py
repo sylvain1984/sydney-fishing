@@ -9,7 +9,17 @@ from config import (
 def assess_safety(spot: dict, day_weather: dict) -> dict:
     wt = spot.get("water_type", "harbour")
     sheltered = bool(spot.get("sheltered"))
-    wind = day_weather.get("wind") or 0.0
+    wind = day_weather.get("wind")
+    swell = day_weather.get("swell_height")
+    if wind is None or (wt != "freshwater" and swell is None):
+        return {
+            "status": "⚠️ 数据不足",
+            "score": "—",
+            "safe": False,
+            "color": "coral",
+            "unavailable": True,
+            "advice": "缺少风速或涌浪预报。出发前请核对 BOM 官方预报。",
+        }
 
     if wt == "freshwater":
         if wind > SHELTERED_WIND_WARN:
@@ -30,8 +40,6 @@ def assess_safety(spot: dict, day_weather: dict) -> dict:
             "color": "sage",
             "advice": "淡水河湖天气良好，非常适合出击，祝大鱼大获！🎉",
         }
-
-    swell = day_weather.get("swell_height") or 0.0
 
     is_exposed_ocean = wt == "ocean" or (wt == "boat" and not sheltered)
 
